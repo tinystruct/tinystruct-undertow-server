@@ -23,12 +23,13 @@ import io.undertow.util.HttpString;
 import org.tinystruct.AbstractApplication;
 import org.tinystruct.ApplicationContext;
 import org.tinystruct.ApplicationException;
+import org.tinystruct.application.Container;
 import org.tinystruct.application.Context;
+import org.tinystruct.application.Variables;
 import org.tinystruct.http.*;
 
 import org.tinystruct.system.annotation.Action;
 import org.tinystruct.system.annotation.Argument;
-import org.tinystruct.system.util.StringUtilities;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jws;
 import io.jsonwebtoken.JwtException;
@@ -51,7 +52,8 @@ import static org.tinystruct.http.Constants.*;
 public class UndertowServer extends AbstractApplication implements Bootstrap {
     private final Logger logger = Logger.getLogger(UndertowServer.class.getName());
     private Undertow server;
-    private boolean started = false;
+    private volatile boolean started = false;
+    private SessionListener sessionListener;
     private Settings settings;
     public static final String HTTP_DATE_FORMAT = "EEE, dd MMM yyyy HH:mm:ss zzz";
     public static final String HTTP_DATE_GMT_TIMEZONE = "GMT";
@@ -166,7 +168,16 @@ public class UndertowServer extends AbstractApplication implements Bootstrap {
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 logger.info("Shutting down Undertow server...");
                 stop();
+                SSEPushManager.shutdownIfInitialized();
             }));
+
+            // Drop the per-session application clones when a session ends.
+            this.sessionListener = event -> {
+                if (event.getType() == SessionEvent.Type.DESTROYED && event.getSession() != null) {
+                    Container.getInstance().removeContext(event.getSession().getId());
+                }
+            };
+            SessionManager.getInstance().addListener(this.sessionListener);
 
             // Keep the main thread alive
             while (started) {
@@ -193,6 +204,14 @@ public class UndertowServer extends AbstractApplication implements Bootstrap {
                 logger.log(Level.SEVERE, "Error stopping server", e);
             }
             started = false;
+
+            // Long-lived SSE streams hold their own threads; close them with the server.
+            SSEPushManager.closeAllIfInitialized();
+
+            if (sessionListener != null) {
+                SessionManager.getInstance().removeListener(sessionListener);
+                sessionListener = null;
+            }
             logger.info("Undertow server stopped");
         }
     }
@@ -335,6 +354,17 @@ public class UndertowServer extends AbstractApplication implements Bootstrap {
                 exchange.dispatch(this);
                 return;
             }
+            // Worker threads are reused across users, so request-scoped template variables must
+            // never survive a request (or be inherited from a previous one).
+            Variables.clear();
+            try {
+                doHandle(exchange);
+            } finally {
+                Variables.clear();
+            }
+        }
+
+        private void doHandle(HttpServerExchange exchange) {
             try {
                 String origin = exchange.getRequestHeaders().getFirst("Origin");
                 String allowOrigin = getAllowOrigin(origin);
@@ -461,8 +491,6 @@ public class UndertowServer extends AbstractApplication implements Bootstrap {
 
             String query = request.getParameter("q");
             if (query != null) {
-                query = StringUtilities.htmlSpecialChars(query);
-
                 Method method = request.method();
                 Action.Mode mode = Action.Mode.fromName(method.name());
                 Object call = ApplicationManager.call(query, context, mode);
@@ -732,7 +760,12 @@ public class UndertowServer extends AbstractApplication implements Bootstrap {
                 }
 
                 // Handle hostname configuration
-                String host = request.headers().get(Header.HOST).toString();
+                String host = String.valueOf(request.headers().get(Header.HOST));
+                // The Host header is client-controlled and ends up in generated links, so accept
+                // only a plain host[:port] value; anything else falls back to localhost.
+                if (!host.matches("[A-Za-z0-9.\\-]+(:\\d{1,5})?|\\[[0-9A-Fa-f:.]+](:\\d{1,5})?")) {
+                    host = "localhost";
+                }
                 String hostName;
                 if ((hostName = this.settings.get("default.hostname")) != null) {
                     if (hostName.length() <= 3) {
@@ -753,19 +786,22 @@ public class UndertowServer extends AbstractApplication implements Bootstrap {
                 context.setAttribute(HTTP_REQUEST, request);
                 context.setAttribute(HTTP_RESPONSE, response);
 
-                // Ensure session cookie (JSESSIONID) is set
+                // Ensure session cookie (JSESSIONID) is set. The cookie counts only if it carries
+                // the id the server is actually using; a client-supplied id that was rejected
+                // (malformed or unknown) is replaced.
+                String sessionId = context.getId();
                 boolean sessionCookieExists = false;
                 for (Cookie cookie : request.cookies()) {
-                    if (cookie.name().equalsIgnoreCase(Constants.JSESSIONID)) {
+                    if (cookie.name().equalsIgnoreCase(Constants.JSESSIONID) && sessionId != null && sessionId.equals(cookie.value())) {
                         sessionCookieExists = true;
                         break;
                     }
                 }
                 if (!sessionCookieExists) {
                     Cookie cookie = new CookieImpl(Constants.JSESSIONID);
-                    if (host.contains(":"))
+                    if (host.contains(":") && !host.startsWith("["))
                         cookie.setDomain(host.substring(0, host.indexOf(":")));
-                    cookie.setValue(context.getId());
+                    cookie.setValue(sessionId);
                     cookie.setHttpOnly(true);
                     cookie.setPath("/");
                     cookie.setMaxAge(-1);
@@ -782,17 +818,35 @@ public class UndertowServer extends AbstractApplication implements Bootstrap {
                     handleDefaultPage(context, response);
                 }
             } catch (ApplicationException e) {
-                logger.log(Level.SEVERE, "Error in request processing", e);
+                ResponseStatus status = ResponseStatus.valueOf(e.getStatus());
+                if (status == null) {
+                    status = ResponseStatus.INTERNAL_SERVER_ERROR;
+                }
+                if (status.code() >= 500) {
+                    logger.log(Level.SEVERE, "Error in request processing", e);
+                }
                 response.setContentType("text/plain; charset=UTF-8");
-                int status = e.getStatus();
-                response.setStatus(ResponseStatus.valueOf(status));
-                response.writeAndFlush("500 - Internal Server Error".getBytes("UTF-8"));
+                response.setStatus(status);
+                response.writeAndFlush(clientMessage(e, status.code()).getBytes("UTF-8"));
                 response.close();
             }
         }
 
+        /**
+         * Text sent to the client for an error. 4xx messages describe the client's mistake and are
+         * kept. 5xx messages can carry internal details (SQL, class names), so outside
+         * {@code system.environment=development} they are replaced with a generic text; the full
+         * error is still logged.
+         */
+        private String clientMessage(ApplicationException e, int status) {
+            String environment = settings.getOrDefault("system.environment", "production");
+            if (status >= 500 && !"development".equalsIgnoreCase(environment)) {
+                return "Internal Server Error";
+            }
+            return e.getMessage() != null ? e.getMessage() : "Error in request processing";
+        }
+
         private void handleRequest(String query, Context context, UndertowResponse response, Action.Mode mode) throws IOException, ApplicationException {
-            query = StringUtilities.htmlSpecialChars(query);
             Object message = ApplicationManager.call(query, context, mode);
             byte[] bytes;
             if (message != null) {

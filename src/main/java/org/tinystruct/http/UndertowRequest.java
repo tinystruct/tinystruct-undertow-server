@@ -18,6 +18,7 @@ package org.tinystruct.http;
 import io.undertow.server.BlockingHttpExchange;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.util.HeaderMap;
+import io.undertow.util.HeaderValues;
 import io.undertow.util.HttpString;
 
 import java.io.BufferedReader;
@@ -144,12 +145,47 @@ public class UndertowRequest implements Request<HttpServerExchange, InputStream>
         return manager.getSession(id, generate);
     }
 
+    /**
+     * Returns the session for this request. A client-supplied {@code JSESSIONID} is honored only
+     * if it is well formed and already exists on the server; otherwise a new server-generated
+     * identifier is used, so a client can never choose its own session id (session fixation).
+     */
     @Override
     public Session getSession() {
-        if (sessionId == null) {
-            sessionId = UUID.randomUUID().toString().replace("-", "").toUpperCase();
+        SessionManager manager = SessionManager.getInstance();
+        Session session = SessionManager.isValidSessionId(sessionId) ? manager.getSession(sessionId, false) : null;
+        if (session == null) {
+            sessionId = SessionManager.newSessionId();
+            session = manager.getSession(sessionId, true);
         }
-        return getSession(sessionId, true);
+        return session;
+    }
+
+    /**
+     * Replaces the current session id with a new one, keeping the session attributes, and sends
+     * the new {@code JSESSIONID} cookie. Call it on privilege change, for example after login.
+     * It must run before the response headers are sent.
+     */
+    @Override
+    public Session regenerateSession() {
+        Session current = getSession();
+        Session fresh = SessionManager.getInstance().regenerateSession(current.getId());
+        sessionId = fresh.getId();
+
+        CookieImpl cookie = new CookieImpl(JSESSIONID);
+        cookie.setValue(sessionId);
+        cookie.setHttpOnly(true);
+        cookie.setSecure(isSecure());
+        cookie.setPath("/");
+        cookie.setMaxAge(-1);
+
+        // Replace, rather than append to, any session cookie already queued on this response.
+        HeaderValues existing = exchange.getResponseHeaders().get(io.undertow.util.Headers.SET_COOKIE);
+        if (existing != null) {
+            existing.removeIf(value -> value.regionMatches(true, 0, JSESSIONID + "=", 0, JSESSIONID.length() + 1));
+        }
+        exchange.getResponseHeaders().add(io.undertow.util.Headers.SET_COOKIE, cookie.toString());
+        return fresh;
     }
 
     @Override
