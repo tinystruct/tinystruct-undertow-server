@@ -20,7 +20,6 @@ import io.undertow.util.Headers;
 import io.undertow.util.HttpString;
 import org.tinystruct.ApplicationException;
 
-import java.io.IOException;
 import java.nio.ByteBuffer;
 
 /**
