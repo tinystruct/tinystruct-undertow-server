@@ -17,6 +17,7 @@ package org.tinystruct.http;
 
 import io.undertow.server.HttpServerExchange;
 import io.undertow.util.Headers;
+import io.undertow.util.HttpString;
 import org.tinystruct.ApplicationException;
 
 import java.io.IOException;
@@ -49,10 +50,13 @@ public class UndertowResponse implements Response<HttpServerExchange, HttpServer
 
     @Override
     public void addHeader(String header, Object value) {
-        if (Headers.fromCache(header) != null) {
-            exchange.getResponseHeaders().add(Headers.fromCache(header), String.valueOf(value));
-            headers.add(new Header(header).set(value));
+        // fromCache only knows the standard headers; custom ones (X-...) were silently dropped.
+        HttpString name = Headers.fromCache(header);
+        if (name == null) {
+            name = new HttpString(header);
         }
+        exchange.getResponseHeaders().add(name, String.valueOf(value));
+        headers.add(new Header(header).set(value));
     }
 
     @Override

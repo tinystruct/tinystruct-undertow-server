@@ -810,6 +810,14 @@ public class UndertowServer extends AbstractApplication implements Bootstrap {
 
                 // Handle query
                 String query = request.getParameter("q");
+                // With clean URLs enabled, /user/42 routes like /?q=user/42 when no q is given.
+                if ((query == null || query.isEmpty())
+                        && "enabled".equalsIgnoreCase(this.settings.get("default.url_rewrite"))) {
+                    String path = request.getPath();
+                    if (path != null && path.length() > 1) {
+                        query = path.substring(1);
+                    }
+                }
                 if (query != null && query.length() > 1) {
                     Method method = request.method();
                     Action.Mode mode = Action.Mode.fromName(method.name());
@@ -848,16 +856,18 @@ public class UndertowServer extends AbstractApplication implements Bootstrap {
 
         private void handleRequest(String query, Context context, UndertowResponse response, Action.Mode mode) throws IOException, ApplicationException {
             Object message = ApplicationManager.call(query, context, mode);
+            // Keep a Content-Type the action set; otherwise default to HTML.
+            boolean typeSet = response.get().getResponseHeaders().contains(Headers.CONTENT_TYPE);
             byte[] bytes;
             if (message != null) {
                 if (message instanceof byte[]) {
                     bytes = (byte[]) message;
                 } else {
-                    response.setContentType("text/html; charset=UTF-8");
+                    if (!typeSet) response.setContentType("text/html; charset=UTF-8");
                     bytes = String.valueOf(message).getBytes("UTF-8");
                 }
             } else {
-                response.setContentType("text/html; charset=UTF-8");
+                if (!typeSet) response.setContentType("text/html; charset=UTF-8");
                 bytes = "No response retrieved!".getBytes("UTF-8");
             }
 
@@ -867,9 +877,11 @@ public class UndertowServer extends AbstractApplication implements Bootstrap {
         }
 
         private void handleDefaultPage(Context context, UndertowResponse response) throws ApplicationException {
-            response.setContentType("text/html; charset=UTF-8");
             Object result = ApplicationManager.call(settings.getOrDefault("default.home.page", "say/Praise the Lord."), context, Action.Mode.HTTP_GET);
             if (!response.isClosed()) {
+                if (!response.get().getResponseHeaders().contains(Headers.CONTENT_TYPE)) {
+                    response.setContentType("text/html; charset=UTF-8");
+                }
                 try {
                     byte[] bytes = String.valueOf(result).getBytes("UTF-8");
                     response.setStatus(ResponseStatus.OK);
