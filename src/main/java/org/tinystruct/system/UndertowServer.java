@@ -30,6 +30,7 @@ import org.tinystruct.http.*;
 
 import org.tinystruct.system.annotation.Action;
 import org.tinystruct.system.annotation.Argument;
+import org.tinystruct.system.util.ServerExecutorFactory;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jws;
 import io.jsonwebtoken.JwtException;
@@ -44,6 +45,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.Date;
 import java.util.Objects;
+import java.util.concurrent.ExecutorService;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -55,6 +57,7 @@ public class UndertowServer extends AbstractApplication implements Bootstrap {
     private volatile boolean started = false;
     private SessionListener sessionListener;
     private Settings settings;
+    private ExecutorService virtualThreadExecutor;
     public static final String HTTP_DATE_FORMAT = "EEE, dd MMM yyyy HH:mm:ss zzz";
     public static final String HTTP_DATE_GMT_TIMEZONE = "GMT";
     public static final int HTTP_CACHE_SECONDS = 60;
@@ -74,7 +77,8 @@ public class UndertowServer extends AbstractApplication implements Bootstrap {
             @Argument(key = "http.proxyPort", description = "Proxy port for http"),
             @Argument(key = "https.proxyHost", description = "Proxy host for https"),
             @Argument(key = "https.proxyPort", description = "Proxy port for https"),
-            @Argument(key = "server-threads", description = "Number of IO threads (default: auto)")
+            @Argument(key = "server-threads", description = "Number of IO threads (default: auto)"),
+            @Argument(key = "server-virtual-threads", description = "Enable virtual threads (Java 21+, default: false)")
     }, example = "bin/dispatcher start --import org.tinystruct.system.UndertowServer --server-port 8080", mode = Action.Mode.CLI)
     @Override
     public void start() throws ApplicationException {
@@ -131,6 +135,18 @@ public class UndertowServer extends AbstractApplication implements Bootstrap {
             if (getContext().getAttribute("--server-threads") != null && !getContext().getAttribute("--server-threads").toString().trim().isEmpty()) {
                 serverThreads = Integer.parseInt(getContext().getAttribute("--server-threads").toString());
             }
+
+            if (getContext().getAttribute("--server-virtual-threads") != null) {
+                this.settings.set(ServerExecutorFactory.VIRTUAL_THREADS_KEY,
+                        getContext().getAttribute("--server-virtual-threads").toString());
+            }
+        }
+
+        if (getConfiguration() != null) {
+            String vt = getConfiguration().get(ServerExecutorFactory.VIRTUAL_THREADS_KEY);
+            if (vt != null && !vt.trim().isEmpty()) {
+                this.settings.set(ServerExecutorFactory.VIRTUAL_THREADS_KEY, vt);
+            }
         }
 
         System.out.println(ApplicationManager.call("--logo", null, Action.Mode.CLI));
@@ -147,8 +163,15 @@ public class UndertowServer extends AbstractApplication implements Bootstrap {
                 builder.setIoThreads(serverThreads);
             }
 
+            if (ServerExecutorFactory.isVirtualThreadsEnabled(this.settings)) {
+                this.virtualThreadExecutor = ServerExecutorFactory.newVirtualThreadPerTaskExecutor();
+                if (this.virtualThreadExecutor != null) {
+                    logger.info("Virtual threads enabled for Undertow handler dispatch (server.virtual_threads=true)");
+                }
+            }
+
             // Set up the HTTP handler
-            builder.setHandler(new DefaultUndertowHandler(this.settings));
+            builder.setHandler(new DefaultUndertowHandler(this.settings, this.virtualThreadExecutor));
 
             // Build and start the server
             server = builder.build();
@@ -212,6 +235,8 @@ public class UndertowServer extends AbstractApplication implements Bootstrap {
                 SessionManager.getInstance().removeListener(sessionListener);
                 sessionListener = null;
             }
+            ServerExecutorFactory.shutdownQuietly(this.virtualThreadExecutor, 5);
+            this.virtualThreadExecutor = null;
             logger.info("Undertow server stopped");
         }
     }
@@ -255,10 +280,12 @@ public class UndertowServer extends AbstractApplication implements Bootstrap {
     private class DefaultUndertowHandler implements HttpHandler {
 
         private final Settings settings;
+        private final ExecutorService virtualThreadExecutor;
         private volatile boolean staticDirWarned = false;
 
-        private DefaultUndertowHandler(Settings settings) {
+        private DefaultUndertowHandler(Settings settings, ExecutorService virtualThreadExecutor) {
             this.settings = settings;
+            this.virtualThreadExecutor = virtualThreadExecutor;
         }
 
         private String getAllowOrigin(String origin) {
@@ -351,7 +378,11 @@ public class UndertowServer extends AbstractApplication implements Bootstrap {
         public void handleRequest(HttpServerExchange exchange) {
             // Move off the IO thread before doing any blocking work (static file I/O, application calls).
             if (exchange.isInIoThread()) {
-                exchange.dispatch(this);
+                if (this.virtualThreadExecutor != null) {
+                    exchange.dispatch(this.virtualThreadExecutor, this);
+                } else {
+                    exchange.dispatch(this);
+                }
                 return;
             }
             // Worker threads are reused across users, so request-scoped template variables must
